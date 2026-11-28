@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
+  Clock,
   Download,
   Film,
   Loader2,
@@ -31,8 +33,8 @@ const FORMAT_OPTIONS: Array<{
   desc: string;
   kind: 'video' | 'audio';
 }> = [
-  { id: 'mp4', label: 'MP4', desc: 'H.264 · Universal', kind: 'video' },
   { id: 'webm', label: 'WebM', desc: 'VP9 · Web optimizado', kind: 'video' },
+  { id: 'mp4', label: 'MP4', desc: 'H.264 · Universal', kind: 'video' },
   { id: 'mov', label: 'MOV', desc: 'QuickTime · Edición', kind: 'video' },
   { id: 'mkv', label: 'MKV', desc: 'Matroska · Archivo', kind: 'video' },
   { id: 'gif', label: 'GIF', desc: 'Animación sin audio', kind: 'video' },
@@ -55,6 +57,71 @@ function formatDurationHuman(ms: number): string {
   return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
 }
 
+function formatEstimateRange(minSec: number, maxSec: number): string {
+  const low = Math.max(1, Math.round(minSec));
+  const high = Math.max(low + 1, Math.round(maxSec));
+  if (high < 60) {
+    return `~${low} a ${high} segundos`;
+  }
+  const lowMin = (low / 60).toFixed(1);
+  const highMin = (high / 60).toFixed(1);
+  return `~${lowMin} a ${highMin} minutos`;
+}
+
+function estimateConversionTime(
+  clip: RecordedClip,
+  targetFormat: ExportFormat,
+  quality: ExportQuality,
+  usingServer: boolean,
+): string {
+  const durSec = Math.max(1, clip.durationMs / 1000);
+  const pxFactor = Math.max(
+    0.45,
+    Math.min(2.2, (clip.width * clip.height) / (1920 * 1080)),
+  );
+  const qFactor = quality === 'high' ? 1.25 : quality === 'medium' ? 0.95 : 0.7;
+
+  let baseSec = 3;
+  if (usingServer) {
+    switch (targetFormat) {
+      case 'mp3':
+      case 'wav':
+        baseSec = Math.max(1.5, durSec * 0.15);
+        break;
+      case 'mp4':
+      case 'mov':
+      case 'mkv':
+        baseSec = Math.max(2, durSec * 0.45 * pxFactor * qFactor);
+        break;
+      case 'webm':
+        baseSec = Math.max(3, durSec * 0.85 * pxFactor * qFactor);
+        break;
+      case 'gif':
+        baseSec = Math.max(2, Math.min(durSec, 30) * 0.6 * qFactor);
+        break;
+    }
+  } else {
+    switch (targetFormat) {
+      case 'wav':
+        baseSec = Math.max(1.5, durSec * 0.25);
+        break;
+      case 'gif':
+        baseSec = Math.max(3, Math.min(durSec, 20) * 0.9 * qFactor + 2);
+        break;
+      case 'mp4':
+      case 'webm':
+        // Browser MediaRecorder re-encodes during real-time playback (~1x duration)
+        baseSec = Math.max(2, durSec * 1.05 + 1.5);
+        break;
+      default:
+        baseSec = Math.max(3, durSec * 0.6);
+        break;
+    }
+  }
+
+  return formatEstimateRange(baseSec * 0.8, baseSec * 1.3);
+}
+
 export function ExportLibraryView({
   clips,
   selectedClipId,
@@ -63,10 +130,17 @@ export function ExportLibraryView({
   onRenameClip,
   onBackToStudio,
 }: ExportLibraryViewProps) {
-  const [format, setFormat] = useState<ExportFormat>('mp4');
+  const selectedClip = clips.find((c) => c.id === selectedClipId) || clips[0] || null;
+  const nativeFormat: ExportFormat = selectedClip?.mimeType.includes('mp4')
+    ? 'mp4'
+    : 'webm';
+
+  const [format, setFormat] = useState<ExportFormat>(nativeFormat);
   const [quality, setQuality] = useState<ExportQuality>('high');
+  const [showOtherFormats, setShowOtherFormats] = useState(false);
   const [serverFfmpeg, setServerFfmpeg] = useState<boolean | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportElapsedSec, setExportElapsedSec] = useState(0);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportDoneFormat, setExportDoneFormat] = useState<string | null>(null);
 
@@ -74,31 +148,57 @@ export function ExportLibraryView({
     browserSupportsMime('video/mp4;codecs=avc1,mp4a.40.2') ||
     browserSupportsMime('video/mp4');
 
+  // Always default to the exact format in which the selected clip was recorded
+  useEffect(() => {
+    if (!selectedClip) return;
+    const clipNative: ExportFormat = selectedClip.mimeType.includes('mp4') ? 'mp4' : 'webm';
+    setFormat(clipNative);
+    setQuality('high');
+    setShowOtherFormats(false);
+    setExportDoneFormat(null);
+    setExportError(null);
+  }, [selectedClip?.id, selectedClip?.mimeType]);
+
   useEffect(() => {
     let active = true;
     fetch('./api/health')
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { ffmpeg?: boolean } | null) => {
         if (!active) return;
-        const ok = Boolean(data?.ffmpeg);
-        setServerFfmpeg(ok);
-        if (!ok && !supportsClientMp4) {
-          setFormat((prev) => (prev === 'mp4' ? 'webm' : prev));
-        }
+        setServerFfmpeg(Boolean(data?.ffmpeg));
       })
       .catch(() => {
         if (!active) return;
         setServerFfmpeg(false);
-        if (!supportsClientMp4) {
-          setFormat((prev) => (prev === 'mp4' ? 'webm' : prev));
-        }
       });
     return () => {
       active = false;
     };
-  }, [supportsClientMp4]);
+  }, []);
 
-  const selectedClip = clips.find((c) => c.id === selectedClipId) || clips[0] || null;
+  useEffect(() => {
+    if (!isExporting) {
+      setExportElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const id = window.setInterval(() => {
+      setExportElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [isExporting]);
+
+  const needsConversion = format !== nativeFormat || quality !== 'high';
+
+  const estimatedTimeText = useMemo(() => {
+    if (!selectedClip || !needsConversion) return null;
+    return estimateConversionTime(
+      selectedClip,
+      format,
+      quality,
+      serverFfmpeg === true,
+    );
+  }, [format, needsConversion, quality, selectedClip, serverFfmpeg]);
 
   const triggerDownload = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
@@ -137,7 +237,7 @@ export function ExportLibraryView({
       return;
     }
     throw new Error(
-      `El formato ${targetFormat.toUpperCase()} requiere el servidor Node/FFmpeg; en GitHub Pages usa WebM, MP4, GIF o WAV.`,
+      `El formato ${targetFormat.toUpperCase()} requiere el servidor Node/FFmpeg; usa el formato original ${nativeExt.toUpperCase()}, GIF o WAV.`,
     );
   };
 
@@ -146,14 +246,13 @@ export function ExportLibraryView({
     setExportError(null);
     setExportDoneFormat(null);
 
-    const nativeExt = selectedClip.mimeType.includes('mp4') ? 'mp4' : 'webm';
     const baseName =
       selectedClip.name.trim().replace(/\.[^/.]+$/, '') || 'captura-studio';
 
-    // Direct native download when format matches the raw MediaRecorder container and high quality
-    if (format === nativeExt && quality === 'high') {
-      triggerDownload(selectedClip.blob, `${baseName}.${nativeExt}`);
-      setExportDoneFormat(format.toUpperCase());
+    // Direct native download when format matches the recorded container and high quality
+    if (format === nativeFormat && quality === 'high') {
+      triggerDownload(selectedClip.blob, `${baseName}.${nativeFormat}`);
+      setExportDoneFormat(nativeFormat.toUpperCase());
       return;
     }
 
@@ -164,7 +263,7 @@ export function ExportLibraryView({
           format,
           quality,
           fps: String(selectedClip.fps),
-          inputExt: nativeExt,
+          inputExt: nativeFormat,
           filename: baseName,
         });
 
@@ -183,7 +282,6 @@ export function ExportLibraryView({
           return;
         }
 
-        // If static hosting returned 404/405, fall back cleanly to client-side export
         if (response.status !== 404 && response.status !== 405) {
           let message = 'No se pudo completar la exportación.';
           try {
@@ -194,7 +292,7 @@ export function ExportLibraryView({
         }
       }
 
-      await runClientExport(selectedClip, format, baseName, nativeExt);
+      await runClientExport(selectedClip, format, baseName, nativeFormat);
       setExportDoneFormat(format.toUpperCase());
     } catch (err) {
       setExportError(
@@ -216,7 +314,7 @@ export function ExportLibraryView({
             Todavía no hay grabaciones
           </h2>
           <p className="text-xs text-slate-400 leading-relaxed mb-6">
-            Cuando grabes tu pantalla y detengas la captura, tus videos aparecerán aquí listos para previsualizar y exportar a MP4, WebM, MOV, MKV, GIF, MP3 o WAV.
+            Cuando grabes tu pantalla y detengas la captura, tus videos aparecerán aquí listos para descargar en su formato original de inmediato o convertirlos a otro formato.
           </p>
           <button
             type="button"
@@ -253,11 +351,7 @@ export function ExportLibraryView({
             return (
               <div
                 key={clip.id}
-                onClick={() => {
-                  onSelectClip(clip.id);
-                  setExportDoneFormat(null);
-                  setExportError(null);
-                }}
+                onClick={() => onSelectClip(clip.id)}
                 className={`px-4 py-3 flex items-start justify-between gap-3 cursor-pointer transition-colors ${
                   active ? 'bg-blue-600/12' : 'hover:bg-white/4'
                 }`}
@@ -293,7 +387,7 @@ export function ExportLibraryView({
         </div>
       </aside>
 
-      {/* Center + Right: Video Preview & Multi-Format Export */}
+      {/* Center + Right: Video Preview & Export */}
       {selectedClip && (
         <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
           {/* Video Player Viewport */}
@@ -307,6 +401,8 @@ export function ExportLibraryView({
                 className="bg-[#12151C] border border-white/10 focus:border-blue-500 rounded-lg px-3 py-1.5 text-sm font-medium text-slate-100 focus:outline-none min-w-[220px]"
               />
               <div className="flex items-center gap-3 text-xs text-slate-400 font-mono-tabular">
+                <span>{nativeFormat.toUpperCase()}</span>
+                <span aria-hidden="true">·</span>
                 <span>
                   {selectedClip.width}×{selectedClip.height}
                 </span>
@@ -331,96 +427,157 @@ export function ExportLibraryView({
           </div>
 
           {/* Export Options Panel */}
-          <div className="w-full lg:w-[340px] shrink-0 bg-[#12151C] border-t lg:border-t-0 lg:border-l border-white/10 p-5 flex flex-col justify-between gap-6 overflow-y-auto">
-            <div className="space-y-6">
+          <div className="w-full lg:w-[360px] shrink-0 bg-[#12151C] border-t lg:border-t-0 lg:border-l border-white/10 p-5 flex flex-col justify-between gap-5 overflow-y-auto">
+            <div className="space-y-5">
               <div>
                 <h3 className="text-sm font-semibold text-slate-100 mb-1">
                   Exportar grabación
                 </h3>
-                <p className="text-xs text-slate-400">
-                  Elige el formato de salida y la calidad para descargar directamente a tu equipo.
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Por defecto se descarga en el formato original en que fue grabado ({nativeFormat.toUpperCase()}) sin espera.
                 </p>
               </div>
 
-              {/* Format Grid */}
-              <div className="space-y-2.5">
-                <span className="text-xs font-medium text-slate-300 block">
-                  Formato de archivo
-                </span>
-                <div className="grid grid-cols-2 gap-2">
-                  {FORMAT_OPTIONS.map((opt) => {
-                    const active = format === opt.id;
-                    const disabledAudioOnly = opt.kind === 'audio' && !selectedClip.hasAudio;
-                    const requiresServer =
-                      serverFfmpeg === false &&
-                      (opt.id === 'mov' ||
-                        opt.id === 'mkv' ||
-                        opt.id === 'mp3' ||
-                        (opt.id === 'mp4' &&
-                          !supportsClientMp4 &&
-                          !selectedClip.mimeType.includes('mp4')));
-                    const isDisabled = disabledAudioOnly || requiresServer;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        disabled={isDisabled}
-                        onClick={() => {
-                          setFormat(opt.id);
-                          setExportDoneFormat(null);
-                          setExportError(null);
-                        }}
-                        className={`flex flex-col items-start p-2.5 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                          active
-                            ? 'bg-blue-600/18 border-blue-500 text-white'
-                            : 'bg-[#171B24] border-white/8 text-slate-300 hover:border-white/20'
-                        }`}
-                      >
-                        <div className="flex items-center gap-1.5 text-xs font-semibold">
-                          {opt.kind === 'video' ? (
-                            <Video className="w-3.5 h-3.5 text-blue-400" />
-                          ) : (
-                            <Music className="w-3.5 h-3.5 text-emerald-400" />
-                          )}
-                          <span>{opt.label}</span>
-                        </div>
-                        <span className="text-[10px] text-slate-400 mt-0.5 truncate w-full">
-                          {requiresServer ? 'Solo servidor FFmpeg' : opt.desc}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+              {/* Default Native Format Option */}
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFormat(nativeFormat);
+                    setQuality('high');
+                    setExportDoneFormat(null);
+                    setExportError(null);
+                  }}
+                  className={`w-full flex items-center justify-between p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                    format === nativeFormat && quality === 'high'
+                      ? 'bg-blue-600/18 border-blue-500 text-white'
+                      : 'bg-[#171B24] border-white/10 text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-semibold">
+                      <Video className="w-3.5 h-3.5 text-blue-400" />
+                      <span>{nativeFormat.toUpperCase()} (Original grabado)</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Descarga inmediata · Sin tiempo de conversión
+                    </p>
+                  </div>
+                </button>
               </div>
 
-              {/* Quality Selector */}
-              <div className="space-y-2 pt-4 border-t border-white/10">
-                <span className="text-xs font-medium text-slate-300 block">
-                  Calidad y compresión
-                </span>
-                <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#0B0D11] rounded-lg border border-white/5">
-                  {(
-                    [
-                      { id: 'high', label: 'Alta' },
-                      { id: 'medium', label: 'Media' },
-                      { id: 'low', label: 'Ligera' },
-                    ] as const
-                  ).map((q) => (
-                    <button
-                      key={q.id}
-                      type="button"
-                      onClick={() => setQuality(q.id)}
-                      className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                        quality === q.id
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {q.label}
-                    </button>
-                  ))}
+              {/* Optional Conversion Toggle & Format Selector */}
+              <div className="pt-4 border-t border-white/10 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-300">
+                    Convertir a otro formato (opcional)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowOtherFormats((v) => !v)}
+                    className="text-xs font-medium text-blue-400 hover:text-blue-300 cursor-pointer"
+                  >
+                    {showOtherFormats || needsConversion ? 'Ocultar' : 'Elegir formato'}
+                  </button>
                 </div>
+
+                {(showOtherFormats || needsConversion) && (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 gap-2">
+                      {FORMAT_OPTIONS.filter((opt) => opt.id !== nativeFormat).map((opt) => {
+                        const active = format === opt.id;
+                        const disabledAudioOnly =
+                          opt.kind === 'audio' && !selectedClip.hasAudio;
+                        const requiresServer =
+                          serverFfmpeg === false &&
+                          (opt.id === 'mov' ||
+                            opt.id === 'mkv' ||
+                            opt.id === 'mp3' ||
+                            (opt.id === 'mp4' &&
+                              !supportsClientMp4 &&
+                              !selectedClip.mimeType.includes('mp4')));
+                        const isDisabled = disabledAudioOnly || requiresServer;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={isDisabled}
+                            onClick={() => {
+                              setFormat(opt.id);
+                              setExportDoneFormat(null);
+                              setExportError(null);
+                            }}
+                            className={`flex flex-col items-start p-2.5 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                              active
+                                ? 'bg-blue-600/18 border-blue-500 text-white'
+                                : 'bg-[#171B24] border-white/8 text-slate-300 hover:border-white/20'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 text-xs font-semibold">
+                              {opt.kind === 'video' ? (
+                                <Video className="w-3.5 h-3.5 text-blue-400" />
+                              ) : (
+                                <Music className="w-3.5 h-3.5 text-emerald-400" />
+                              )}
+                              <span>{opt.label}</span>
+                            </div>
+                            <span className="text-[10px] text-slate-400 mt-0.5 truncate w-full">
+                              {requiresServer ? 'Solo servidor FFmpeg' : opt.desc}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Quality Selector for Conversion */}
+                    <div className="space-y-2">
+                      <span className="text-xs font-medium text-slate-300 block">
+                        Calidad de conversión
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#0B0D11] rounded-lg border border-white/5">
+                        {(
+                          [
+                            { id: 'high', label: 'Alta' },
+                            { id: 'medium', label: 'Media' },
+                            { id: 'low', label: 'Ligera' },
+                          ] as const
+                        ).map((q) => (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => setQuality(q.id)}
+                            className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                              quality === q.id
+                                ? 'bg-blue-600 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {q.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
+
+              {/* Conversion Time Warning */}
+              {needsConversion && estimatedTimeText && (
+                <div className="p-3 bg-amber-950/35 border border-amber-500/35 rounded-lg text-xs text-amber-100 space-y-1.5">
+                  <div className="flex items-center gap-2 font-semibold text-amber-300">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Conversión requerida</span>
+                  </div>
+                  <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                    Convertir de {nativeFormat.toUpperCase()} a{' '}
+                    <strong>{format.toUpperCase()}</strong> procesará el archivo antes de descargarlo.
+                  </p>
+                  <div className="flex items-center gap-1.5 text-[11px] font-mono-tabular text-amber-200 pt-0.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>Tiempo estimado: {estimatedTimeText}</span>
+                  </div>
+                </div>
+              )}
 
               {exportError && (
                 <div className="p-3 bg-red-950/50 border border-red-500/40 rounded-lg text-xs text-red-200">
@@ -447,12 +604,19 @@ export function ExportLibraryView({
                 {isExporting ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Convirtiendo a {format.toUpperCase()}…</span>
+                    <span>
+                      Convirtiendo a {format.toUpperCase()}… ({exportElapsedSec}s)
+                    </span>
+                  </>
+                ) : needsConversion ? (
+                  <>
+                    <Download className="w-4 h-4" />
+                    <span>Convertir y descargar {format.toUpperCase()}</span>
                   </>
                 ) : (
                   <>
                     <Download className="w-4 h-4" />
-                    <span>Exportar y descargar {format.toUpperCase()}</span>
+                    <span>Descargar {nativeFormat.toUpperCase()} original</span>
                   </>
                 )}
               </button>
