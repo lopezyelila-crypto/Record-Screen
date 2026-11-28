@@ -1,0 +1,6 @@
+{
+  "name": "Captura Studio",
+  "description": "Estudio profesional de grabación de pantalla, audio del sistema, micrófono y cámara con máscaras personalizables y exportación multiformato.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
