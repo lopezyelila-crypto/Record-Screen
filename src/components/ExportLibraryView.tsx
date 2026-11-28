@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -9,6 +9,12 @@ import {
   Video,
 } from 'lucide-react';
 import type { ExportFormat, ExportQuality, RecordedClip } from '../types/studio';
+import {
+  browserSupportsMime,
+  exportBlobToGifClient,
+  exportBlobToWavClient,
+  transcodeVideoClient,
+} from '../utils/clientExporter';
 
 interface ExportLibraryViewProps {
   clips: RecordedClip[];
@@ -59,9 +65,38 @@ export function ExportLibraryView({
 }: ExportLibraryViewProps) {
   const [format, setFormat] = useState<ExportFormat>('mp4');
   const [quality, setQuality] = useState<ExportQuality>('high');
+  const [serverFfmpeg, setServerFfmpeg] = useState<boolean | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportDoneFormat, setExportDoneFormat] = useState<string | null>(null);
+
+  const supportsClientMp4 =
+    browserSupportsMime('video/mp4;codecs=avc1,mp4a.40.2') ||
+    browserSupportsMime('video/mp4');
+
+  useEffect(() => {
+    let active = true;
+    fetch('./api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ffmpeg?: boolean } | null) => {
+        if (!active) return;
+        const ok = Boolean(data?.ffmpeg);
+        setServerFfmpeg(ok);
+        if (!ok && !supportsClientMp4) {
+          setFormat((prev) => (prev === 'mp4' ? 'webm' : prev));
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setServerFfmpeg(false);
+        if (!supportsClientMp4) {
+          setFormat((prev) => (prev === 'mp4' ? 'webm' : prev));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [supportsClientMp4]);
 
   const selectedClip = clips.find((c) => c.id === selectedClipId) || clips[0] || null;
 
@@ -74,6 +109,36 @@ export function ExportLibraryView({
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  const runClientExport = async (
+    clip: RecordedClip,
+    targetFormat: ExportFormat,
+    baseName: string,
+    nativeExt: string,
+  ) => {
+    if (targetFormat === nativeExt && quality === 'high') {
+      triggerDownload(clip.blob, `${baseName}.${nativeExt}`);
+      return;
+    }
+    if (targetFormat === 'wav') {
+      const wavBlob = await exportBlobToWavClient(clip.blob);
+      triggerDownload(wavBlob, `${baseName}.wav`);
+      return;
+    }
+    if (targetFormat === 'gif') {
+      const gifBlob = await exportBlobToGifClient(clip.blob, clip.durationMs, quality);
+      triggerDownload(gifBlob, `${baseName}.gif`);
+      return;
+    }
+    if (targetFormat === 'mp4' || targetFormat === 'webm') {
+      const outBlob = await transcodeVideoClient(clip.blob, targetFormat, clip.fps, quality);
+      triggerDownload(outBlob, `${baseName}.${targetFormat}`);
+      return;
+    }
+    throw new Error(
+      `El formato ${targetFormat.toUpperCase()} requiere el servidor Node/FFmpeg; en GitHub Pages usa WebM, MP4, GIF o WAV.`,
+    );
   };
 
   const handleExport = async () => {
@@ -94,33 +159,42 @@ export function ExportLibraryView({
 
     setIsExporting(true);
     try {
-      const params = new URLSearchParams({
-        format,
-        quality,
-        fps: String(selectedClip.fps),
-        inputExt: nativeExt,
-        filename: baseName,
-      });
+      if (serverFfmpeg) {
+        const params = new URLSearchParams({
+          format,
+          quality,
+          fps: String(selectedClip.fps),
+          inputExt: nativeExt,
+          filename: baseName,
+        });
 
-      const response = await fetch(`/api/export?${params.toString()}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-        },
-        body: selectedClip.blob,
-      });
+        const response = await fetch(`./api/export?${params.toString()}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+          },
+          body: selectedClip.blob,
+        });
 
-      if (!response.ok) {
-        let message = 'No se pudo completar la exportación.';
-        try {
-          const data = (await response.json()) as { error?: string };
-          if (data.error) message = data.error;
-        } catch {}
-        throw new Error(message);
+        if (response.ok) {
+          const outBlob = await response.blob();
+          triggerDownload(outBlob, `${baseName}.${format}`);
+          setExportDoneFormat(format.toUpperCase());
+          return;
+        }
+
+        // If static hosting returned 404/405, fall back cleanly to client-side export
+        if (response.status !== 404 && response.status !== 405) {
+          let message = 'No se pudo completar la exportación.';
+          try {
+            const data = (await response.json()) as { error?: string };
+            if (data.error) message = data.error;
+          } catch {}
+          throw new Error(message);
+        }
       }
 
-      const outBlob = await response.blob();
-      triggerDownload(outBlob, `${baseName}.${format}`);
+      await runClientExport(selectedClip, format, baseName, nativeExt);
       setExportDoneFormat(format.toUpperCase());
     } catch (err) {
       setExportError(
@@ -277,11 +351,20 @@ export function ExportLibraryView({
                   {FORMAT_OPTIONS.map((opt) => {
                     const active = format === opt.id;
                     const disabledAudioOnly = opt.kind === 'audio' && !selectedClip.hasAudio;
+                    const requiresServer =
+                      serverFfmpeg === false &&
+                      (opt.id === 'mov' ||
+                        opt.id === 'mkv' ||
+                        opt.id === 'mp3' ||
+                        (opt.id === 'mp4' &&
+                          !supportsClientMp4 &&
+                          !selectedClip.mimeType.includes('mp4')));
+                    const isDisabled = disabledAudioOnly || requiresServer;
                     return (
                       <button
                         key={opt.id}
                         type="button"
-                        disabled={disabledAudioOnly}
+                        disabled={isDisabled}
                         onClick={() => {
                           setFormat(opt.id);
                           setExportDoneFormat(null);
@@ -302,7 +385,7 @@ export function ExportLibraryView({
                           <span>{opt.label}</span>
                         </div>
                         <span className="text-[10px] text-slate-400 mt-0.5 truncate w-full">
-                          {opt.desc}
+                          {requiresServer ? 'Solo servidor FFmpeg' : opt.desc}
                         </span>
                       </button>
                     );

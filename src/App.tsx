@@ -320,7 +320,7 @@ export default function App() {
       }));
       refreshDevices();
     },
-    [refreshDevices, stopWebcamStream],
+    [isInIframe, refreshDevices, stopWebcamStream],
   );
 
   const handleToggleWebcam = useCallback(() => {
@@ -947,6 +947,7 @@ export default function App() {
               countdownValue={countdownValue}
               isRecordingOrPaused={isRecordingLocked}
               errorMessage={errorMessage}
+              onDismissError={() => setErrorMessage(null)}
               isInIframe={isInIframe}
             />
 

@@ -27,6 +27,7 @@ interface StudioStageProps {
   countdownValue: number | null;
   isRecordingOrPaused: boolean;
   errorMessage: string | null;
+  onDismissError?: () => void;
   isInIframe?: boolean;
 }
 
@@ -73,6 +74,7 @@ export function StudioStage({
   countdownValue,
   isRecordingOrPaused,
   errorMessage,
+  onDismissError,
   isInIframe = false,
 }: StudioStageProps) {
   const stageBoxRef = useRef<HTMLDivElement>(null);
@@ -297,6 +299,16 @@ export function StudioStage({
               >
                 Abrir en pestaña nueva
               </a>
+            )}
+            {onDismissError && (
+              <button
+                type="button"
+                onClick={onDismissError}
+                aria-label="Cerrar aviso"
+                className="px-2 py-1 text-red-200/70 hover:text-white cursor-pointer"
+              >
+                ×
+              </button>
             )}
           </div>
         </div>
